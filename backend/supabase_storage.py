@@ -147,12 +147,14 @@ def upload_image_to_supabase(image_data, filename, user_id, project_id, folder_n
         
         return local_path
 
-def upload_nifti_to_supabase(nifti_data, filename, user_id, project_id, folder_name, bucket_name="volumes", model_name=None, parameters=None, is_playground=False, affine=None):
+def upload_nifti_to_supabase(nifti_data, filename, user_id, project_id, folder_name, bucket_name="volumes", model_name=None, parameters=None, is_playground=False, affine=None, data_dtype=None):
     """
     Upload a NIFTI file to Supabase Storage and record it in the database
     
     Args:
         is_playground: If True, skip database insertion
+        data_dtype: on-disk dtype (e.g. np.uint16); nibabel stores the scaling in scl_slope/scl_inter.
+                    None keeps the array's own dtype. WaveDiT 256^3 needs it to fit the 50 MB cap.
     """
     # Create path for the file
     path = f"{user_id}/{project_id}/{folder_name}/{filename}"
@@ -166,6 +168,8 @@ def upload_nifti_to_supabase(nifti_data, filename, user_id, project_id, folder_n
         # The caller knows the volume's orientation (3D GANs: L,P,S after orient3d); identity otherwise.
         affine = np.eye(4) if affine is None else affine
         nii_img = nib.Nifti1Image(nifti_data, affine=affine)
+        if data_dtype is not None:
+            nii_img.set_data_dtype(data_dtype)
         nib.save(nii_img, temp_file)
         
         # Read the file back as bytes
@@ -212,6 +216,8 @@ def upload_nifti_to_supabase(nifti_data, filename, user_id, project_id, folder_n
         
         # Save the NIFTI file locally
         nii_img = nib.Nifti1Image(nifti_data, affine=affine)
+        if data_dtype is not None:
+            nii_img.set_data_dtype(data_dtype)
         nib.save(nii_img, local_path)
         
         return local_path 

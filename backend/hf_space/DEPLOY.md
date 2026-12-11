@@ -26,7 +26,7 @@
    ▲ at boot: snapshot_download (Space secret HF_TOKEN)        │ publish
    │                                                           ▼
  HF model repo  ALIUD1/braingen-assets  [PRIVATE]           Supabase (storage + DB)  [unchanged]
-   model/          7 GAN weight files (~450 MB) + WaveDiT-128.pth (1.7 GB)
+   model/          7 GAN weight files (~450 MB) + WaveDiT-128.pth, WaveDiT-256.pth (1.7 GB each)
    conddiff_bundle/  = web_bundle/ (checkpoint + 42 BraTS slices + manifest, 367 MB)
 ```
 
@@ -114,13 +114,31 @@ Laptop (the 7 GAN files the code loads):
 hf repos create ALIUD1/braingen-assets --private
 hf upload ALIUD1/braingen-assets C:/Users/alexl/code/Research/socr/_socr_checkpoints/app/inference/model model --include generator_epoch_200_seg.pth --include generator_epoch_145.pth --include generator_epoch_95_seg.pth --include generator_coarse_epoch_16_2500.pth --include generator_fine_epoch_16_2500.pth --include generator_epoch_6100.pth --include generator_epoch_3d64.pth
 ```
-WaveDiT's checkpoint goes to the same `model/` folder, so `snapshot_download` at boot drops it where
-`inference/wavedit_inference.py` looks for it. It is ~1.7 GB, so it is a separate upload:
+WaveDiT's checkpoints go to the same `model/` folder, so `snapshot_download` at boot drops them where
+`inference/wavedit_inference.py` looks for them. They are ~1.7 GB each, so they are separate uploads:
 ```bash
 hf upload ALIUD1/braingen-assets <path>/WaveDiT-128.pth model/WaveDiT-128.pth
+hf upload ALIUD1/braingen-assets <path>/WaveDiT-256.pth model/WaveDiT-256.pth
 ```
-WaveDiT is OPTIONAL at boot: if this file is absent the Space still starts and serves the other six
-models, and only WaveDiT requests fail (app.py wraps the load and logs the reason).
+WaveDiT is OPTIONAL at boot, per resolution: if a file is absent the Space still starts and serves
+everything else, and only requests for that resolution fail (app.py wraps each load and logs the
+reason). The 256 window is its own variable, `WAVEDIT_256_GPU_DURATION` (default 80; 128 keeps
+`WAVEDIT_GPU_DURATION`, default 60). Like the diffuser, every WaveDiT volume records `gpu_seconds`:
+time the first 50-step 256 run after a restart and tighten the window to ~1.5x that (<= 80).
+
+Three things to know before turning 256 on:
+- **Order.** Vercel deploys `main` on merge, the Space only on `push_space.py`. Upload
+  `WaveDiT-256.pth` and push the Space FIRST: the Space code before this change maps any
+  resolution it does not know to 128, so a site that offers 256 in front of an old Space silently
+  returns a 128^3 volume (recorded as `"resolution": "128"`), clamped to the old 6-95 age range.
+- **The website's 60 s still applies (6.4).** The 80 s window is GPU time; the whole request
+  (queue wait + cold start + sampling + the ~31 MB upload to Supabase) must still finish inside
+  `maxDuration = 60` in `app/api/generate/route.ts`, or the user gets a 504 while the Space
+  publishes the volume anyway. The laptop GPU took 74 s for 50 steps at 256^3, so check the
+  first cold 50-step run end to end, not just `gpu_seconds`.
+- **Quota.** 80 is requested as 80 x 1.5 = 120 s, and ZeroGPU refuses a call when less than the
+  requested time is left, whatever the step count. On the free 300 s/day that is at most two
+  256 calls a day if the requested time is what gets charged (§4, test 1).
 
 Great Lakes **login node**, which has internet (compute nodes don't):
 ```bash
