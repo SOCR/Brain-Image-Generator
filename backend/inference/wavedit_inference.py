@@ -18,7 +18,8 @@ is the SAME architecture (142,012,367 parameters) fine-tuned from the 128 one on
 both build through the same code path; only the file and the output size differ. Each checkpoint
 is SELF-CONTAINED: alongside ``model_state_dict`` it carries the resolved ``config`` and the
 dataset-derived condition metadata (``condition_config``/``condition_ranges``/``categorical_maps``/
-``null_conditions``), so the architecture is rebuilt from the file itself rather than from a constants table duplicated here.
+``null_conditions``), so the architecture is rebuilt from the file itself rather than from a
+constants table duplicated here.
 
 DEVICE. ``WAVEDIT_DEVICE`` overrides (e.g. ``cpu``/``cuda:1``); otherwise CUDA when available.
 On the Hugging Face ZeroGPU Space this runs inside the worker that hf_space/app.py attaches to the

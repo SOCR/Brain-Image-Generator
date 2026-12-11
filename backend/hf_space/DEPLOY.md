@@ -126,6 +126,20 @@ reason). The 256 window is its own variable, `WAVEDIT_256_GPU_DURATION` (default
 `WAVEDIT_GPU_DURATION`, default 60). Like the diffuser, every WaveDiT volume records `gpu_seconds`:
 time the first 50-step 256 run after a restart and tighten the window to ~1.5x that (<= 80).
 
+Three things to know before turning 256 on:
+- **Order.** Vercel deploys `main` on merge, the Space only on `push_space.py`. Upload
+  `WaveDiT-256.pth` and push the Space FIRST: the Space code before this change maps any
+  resolution it does not know to 128, so a site that offers 256 in front of an old Space silently
+  returns a 128^3 volume (recorded as `"resolution": "128"`), clamped to the old 6-95 age range.
+- **The website's 60 s still applies (6.4).** The 80 s window is GPU time; the whole request
+  (queue wait + cold start + sampling + the ~31 MB upload to Supabase) must still finish inside
+  `maxDuration = 60` in `app/api/generate/route.ts`, or the user gets a 504 while the Space
+  publishes the volume anyway. The laptop GPU took 74 s for 50 steps at 256^3, so check the
+  first cold 50-step run end to end, not just `gpu_seconds`.
+- **Quota.** 80 is requested as 80 x 1.5 = 120 s, and ZeroGPU refuses a call when less than the
+  requested time is left, whatever the step count. On the free 300 s/day that is at most two
+  256 calls a day if the requested time is what gets charged (§4, test 1).
+
 Great Lakes **login node**, which has internet (compute nodes don't):
 ```bash
 module load python && source ~/envs/brainmri/bin/activate
