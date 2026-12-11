@@ -2,7 +2,7 @@
 
 import { useState, useEffect } from 'react'
 import { toast } from '@/hooks/use-toast'
-import ParameterControlPanel from '@/components/projects/ParameterControlPanel'
+import ParameterControlPanel, { WAVEDIT_AGE_RANGE } from '@/components/projects/ParameterControlPanel'
 import ImageViewerPanel, { ImageSet } from '@/components/projects/ImageViewerPanel'
 import { parseParams } from '@/lib/download'
 
@@ -93,16 +93,26 @@ export default function GenerationPageClient({ projectId, userId, isPlayground =
 
   // Keep the shared resolution value valid for the newly selected 3D model. `resolution` is one
   // piece of state shared by both 3D models, and their option sets do not overlap at all
-  // (GAN 3D: 32/64; WaveDiT: 128), so a value carried over from the other model would be sent as
-  // a resolution that model cannot produce. This mirrors the GAN branch that already existed.
+  // (GAN 3D: 32/64; WaveDiT: 128/256), so a value carried over from the other model would be sent
+  // as a resolution that model cannot produce. This mirrors the GAN branch that already existed.
   useEffect(() => {
     if (selectedModel === 'braingen_gan3d_BraTS_64_v1 (3D)') {
       setResolution(prev => (prev === '32' || prev === '64' ? prev : '64'))
     }
     if (selectedModel === 'braingen_WaveDiT_v1 (3D)') {
-      setResolution(prev => (prev === '128' ? prev : '128'))
+      setResolution(prev => (prev in WAVEDIT_AGE_RANGE ? prev : '128'))
     }
   }, [selectedModel])
+
+  // Each WaveDiT resolution is its own checkpoint with its own trained age range (256: 23.5-33
+  // only), so an age that was valid at 128 can be out of range after switching. Clamp the state
+  // itself, so the input, the POST and the recorded parameters all show the age actually used.
+  useEffect(() => {
+    if (selectedModel === 'braingen_WaveDiT_v1 (3D)' && resolution in WAVEDIT_AGE_RANGE) {
+      const [min, max] = WAVEDIT_AGE_RANGE[resolution]
+      setAge(prev => Math.max(min, Math.min(max, prev)))
+    }
+  }, [selectedModel, resolution])
 
   // The conditional diffusion model runs a real DDIM sampling loop on the CPU (~950 GFLOP per
   // step, 50 steps by default) and backend/image_generation.py loops `for i in range(n_images)`
@@ -326,7 +336,7 @@ export default function GenerationPageClient({ projectId, userId, isPlayground =
 
     if (selectedModel === 'braingen_WaveDiT_v1 (3D)') {
       // Keys match image_generation.py's params.get() lookups for this branch. `resolution` is the
-      // model's own control (native 128^3), so it is sent and recorded with the image.
+      // model's own control (128 or 256, one checkpoint each), so it is sent and recorded with the image.
       return { age, steps, seed, resolution }
     }
 

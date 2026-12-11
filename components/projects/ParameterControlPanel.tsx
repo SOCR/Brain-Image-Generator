@@ -9,6 +9,17 @@ import { Input } from '@/components/ui/input'
 import { Slider } from '@/components/ui/slider'
 import { Loader2 } from 'lucide-react'
 
+// WaveDiT's output resolutions, each mapped to the age range ITS checkpoint was trained on. Each
+// resolution is a separate checkpoint, and the 256^3 one was fine-tuned on young adults only, so
+// the ranges differ a lot. The backend clamps to the checkpoint's own condition_ranges (128: 5.9-88,
+// 256: 23.5-33) -- an age outside them would silently produce the boundary age's brain -- so these
+// must match backend/inference/wavedit_inference.py's checkpoints. Exported because
+// GenerationPageClient clamps the age state with it when the resolution changes.
+export const WAVEDIT_AGE_RANGE: Record<string, [number, number]> = {
+  '128': [6, 88],
+  '256': [23.5, 33],
+}
+
 interface ParameterControlPanelProps {
   // Model selection
   dimensionType: '2D' | '3D'
@@ -127,11 +138,9 @@ export default function ParameterControlPanel({
     { id: 'braingen_gan3d_BraTS_64_v1 (3D)', name: 'GAN 3D BraTS 64 v1' },
   ]
 
-  // Output resolutions WaveDiT offers. Only the native 128^3 checkpoint is deployed, so this is a
-  // one-item list rather than an arbitrary choice -- but it is a real control, because the value
-  // is sent to the backend and recorded with the image, and because a one-item list reads as
-  // "this is the model's output size" instead of leaving the user to guess.
-  const WAVEDIT_RESOLUTIONS = ['128']
+  // Output resolutions WaveDiT offers: one native checkpoint per size (see WAVEDIT_AGE_RANGE).
+  // The value is sent to the backend, selects the checkpoint there, and is recorded with the image.
+  const WAVEDIT_RESOLUTIONS = Object.keys(WAVEDIT_AGE_RANGE)
 
   // Per-model ceiling on "Number of Images". The GANs are a single forward pass each, so five
   // is cheap. The conditional diffusion model runs a full DDIM sampling loop on the CPU and the
@@ -439,6 +448,7 @@ export default function ParameterControlPanel({
     if (selectedModel === 'braingen_WaveDiT_v1 (3D)') {
       // WaveDiT's own axes: age conditions the volume, steps is the ODE integration count and
       // seed makes a sample reproducible.
+      const [ageMin, ageMax] = WAVEDIT_AGE_RANGE[resolution] ?? WAVEDIT_AGE_RANGE['128']
       return (
         <div className="space-y-4 mt-4">
           {/* Resolution */}
@@ -455,7 +465,8 @@ export default function ParameterControlPanel({
               </SelectContent>
             </Select>
             <p className="text-xs text-gray-500 dark:text-gray-400 mt-1">
-              Native output size of the deployed checkpoint.
+              Each size is its own checkpoint at its native resolution. 256³ takes longer and
+              produces a ~30 MB file.
             </p>
           </div>
 
@@ -464,14 +475,22 @@ export default function ParameterControlPanel({
             <Input
               id="age-input"
               type="number"
-              min={6}
-              max={95}
+              min={ageMin}
+              max={ageMax}
+              step={0.5}
               value={age}
-              onChange={(e) => setAge(Math.max(6, Math.min(95, parseInt(e.target.value) || 50)))}
+              // Clamp on blur, not per keystroke: with 256's 23.5-33 range a per-keystroke clamp
+              // turns the first digit typed ("2") into 23.5 and makes typing "28" impossible.
+              onChange={(e) => {
+                const v = parseFloat(e.target.value)
+                if (!Number.isNaN(v)) setAge(v)
+              }}
+              onBlur={() => setAge(Math.max(ageMin, Math.min(ageMax, age)))}
               className="w-full bg-white dark:bg-gray-800 mt-1"
             />
             <p className="text-xs text-gray-500 dark:text-gray-400 mt-1">
-              Conditioning range: 6 to 95 years
+              Conditioning range: {ageMin} to {ageMax} years
+              {resolution === '256' && ' (the 256³ checkpoint was trained on young adults only)'}
             </p>
           </div>
 
