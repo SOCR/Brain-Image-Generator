@@ -204,8 +204,8 @@ cdiff._generate_live = _render_live
 
 
 # --- 4b. WAVEDIT (braingen_WaveDiT_v1 (3D)): SAME TREATMENT AS THE DIFFUSER ---------------------
-# WaveDiT is the second model here that is worth a GPU: one 128^3 volume is an ODE loop over a
-# 1.7 GB checkpoint, which on the Space's CPU would be minutes per image. It follows the exact
+# WaveDiT is the second model here that is worth a GPU: one 128^3 or 256^3 volume is an ODE loop
+# over a 1.7 GB checkpoint, which on the Space's CPU would be minutes per image. It follows the exact
 # pattern above, so the two models cannot drift apart:
 #
 #   * the model is BUILT AND PLACED IN THE MAIN PROCESS (the .to("cuda") below is intercepted by
@@ -217,50 +217,87 @@ cdiff._generate_live = _render_live
 #   * a failure is re-raised as gr.Error inside the worker and stashed for generate(), because
 #     image_generation.py's blanket except would otherwise turn it into "no images".
 #
-# BOOT MUST NOT DEPEND ON IT. Unlike cdiff, whose assets are required, WaveDiT's checkpoint is
-# optional: a Space deployed before the 1.7 GB file reaches ASSETS_REPO is a valid deployment of
-# the other six models. So the load is wrapped, and a failure only disables this one model.
-WAVEDIT_READY = False
-WAVEDIT_REASON = "not attempted"
-try:
-    # Build on CPU, then move: ZeroGPU intercepts the .to("cuda") and replays it in every
-    # worker, which is the point -- see the module comment above.
-    wavedit_inf.load_wavedit_model(device="cuda" if os.environ.get("SPACES_ZERO_GPU") else None)
-    WAVEDIT_READY = True
-except Exception as e:                                  # noqa: BLE001 - boot must survive
-    WAVEDIT_REASON = f"{type(e).__name__}: {e}"
-    print(f"[hf_space] WaveDiT unavailable, the other models are unaffected: {WAVEDIT_REASON}")
+# BOOT MUST NOT DEPEND ON IT. Unlike cdiff, whose assets are required, WaveDiT's checkpoints are
+# optional: a Space deployed before a 1.7 GB file reaches ASSETS_REPO is a valid deployment of
+# the other six models. So EACH resolution's load is wrapped on its own, and a failure disables
+# only that resolution -- a missing WaveDiT-256.pth leaves 128 serving, and vice versa.
+#
+# Every checkpoint in RESOLUTIONS is loaded HERE, at boot, into wavedit_inf._cached. The forked
+# GPU worker inherits that cache, so generate_volume -> get_wavedit_model finds the model already
+# built and never re-reads a checkpoint on the caller's quota. A resolution that failed here is
+# refused in the main process (_wavedit_unavailable) before any GPU is requested, so the worker
+# never tries to load it either.
+WAVEDIT_UNAVAILABLE = {}                                # resolution -> why; absent = loaded
+for _res in wavedit_inf.RESOLUTIONS:
+    try:
+        # Build on CPU, then move: ZeroGPU intercepts the .to("cuda") and replays it in every
+        # worker, which is the point -- see the module comment above.
+        wavedit_inf.load_wavedit_model(device="cuda" if os.environ.get("SPACES_ZERO_GPU") else None,
+                                       resolution=_res)
+    except Exception as e:                              # noqa: BLE001 - boot must survive
+        WAVEDIT_UNAVAILABLE[_res] = f"WaveDiT {_res}^3 unavailable: {type(e).__name__}: {e}"
+        print(f"[hf_space] {WAVEDIT_UNAVAILABLE[_res]} (the other models are unaffected)")
 
-try:
-    WAVEDIT_GPU_DURATION = max(1, round(float(os.environ.get("WAVEDIT_GPU_DURATION", "60"))))
-except (ValueError, OverflowError):                     # same defensive parse as CONDDIFF_GPU_DURATION
-    WAVEDIT_GPU_DURATION = 60
-    print(f"[hf_space] WAVEDIT_GPU_DURATION={os.environ.get('WAVEDIT_GPU_DURATION')!r} is not a "
-          "number -- using 60")
+
+def _wavedit_unavailable(resolution):
+    """Why ``resolution`` cannot be served (None if it can). Unknown values map to the default,
+    exactly as wavedit_inference.generate_volume maps them."""
+    key = str(resolution) if str(resolution) in wavedit_inf.RESOLUTIONS else wavedit_inf.DEFAULT_RESOLUTION
+    return WAVEDIT_UNAVAILABLE.get(key)
+
+
+def _env_seconds(name, default):
+    """Same defensive parse as CONDDIFF_GPU_DURATION: a typo'd Space variable must not crash boot."""
+    try:
+        return max(1, round(float(os.environ.get(name, str(default)))))
+    except (ValueError, OverflowError):
+        print(f"[hf_space] {name}={os.environ.get(name)!r} is not a number -- using {default}")
+        return default
+
+
+# GPU seconds REQUESTED per call, per resolution (see the GPU_DURATION note above for what the
+# number means and the 80 s practical cap). Measured on an RTX 5070 Laptop GPU (8 GB), warm, Euler,
+# 2026-12-10: 128^3 is 0.9 s at 1 step, 1.8 s at 10, 8.4 s at 50; 256^3 is 2.3 s at 1 step,
+# 14.9 s at 10, 73.8 s at 50 (about 1.45 s per step, peak 3.2 GiB allocated). 256 therefore gets
+# its own, larger window; 128 keeps the 60 it had. Tune both from the gpu_seconds each volume
+# records, which excludes the cold-worker CUDA init and weight upload the window must also cover.
+WAVEDIT_GPU_DURATION = _env_seconds("WAVEDIT_GPU_DURATION", 60)
+WAVEDIT_256_GPU_DURATION = _env_seconds("WAVEDIT_256_GPU_DURATION", 80)
+
+
+def _wavedit_gpu_duration(age, steps, seed, resolution=None):
+    """ZeroGPU calls this with the GPU function's own arguments to size each request's window."""
+    return WAVEDIT_256_GPU_DURATION if str(resolution) == "256" else WAVEDIT_GPU_DURATION
+
 
 _generate_volume_cpu = wavedit_inf.generate_volume     # captured before the rebinding below
 
 
-@spaces.GPU(duration=WAVEDIT_GPU_DURATION)
+@spaces.GPU(duration=_wavedit_gpu_duration)
 def _wavedit_on_gpu(age, steps, seed, resolution=None):
     """Run WaveDiT's sampling loop inside a ZeroGPU worker. Same arguments, same return value.
 
     Returns (float32 numpy array in [0, 1], provenance dict). Both are plain picklable CPU objects,
-    which is what the process boundary requires.
+    which is what the process boundary requires. gpu_seconds is added to the provenance, as for
+    the diffuser, so WAVEDIT_*_GPU_DURATION can be tuned from real numbers.
     """
-    if not WAVEDIT_READY:
-        raise gr.Error(WAVEDIT_REASON)
     kwargs = {"age": age, "steps": steps, "seed": seed}
     if resolution is not None:
         kwargs["resolution"] = resolution
+    t0 = time.perf_counter()
     try:
-        return _generate_volume_cpu(**kwargs)
+        volume, provenance = _generate_volume_cpu(**kwargs)
     except Exception as e:
         raise gr.Error(f"{type(e).__name__}: {e}") from e
+    provenance["gpu_seconds"] = round(time.perf_counter() - t0, 3)
+    return volume, provenance
 
 
 def _wavedit_generate_volume(age=50.0, steps=10, seed=42, resolution=None):
     try:
+        reason = _wavedit_unavailable(resolution)
+        if reason:
+            raise gr.Error(reason)
         return _wavedit_on_gpu(age, steps, seed, resolution)
     except Exception as e:
         _last_error.message = getattr(e, "message", None) or str(e)
@@ -331,8 +368,9 @@ def wavedit_preview(age, steps, seed, resolution=None):
     the resolution, step count and seed) so a deployment can be checked before the website is
     pointed at it.
     """
-    if not WAVEDIT_READY:
-        raise gr.Error(WAVEDIT_REASON)
+    reason = _wavedit_unavailable(resolution)
+    if reason:
+        raise gr.Error(reason)
     seed = None if seed is None else int(seed)
     volume, provenance = _wavedit_on_gpu(
         float(age if age is not None else 50), int(steps or 10), seed, resolution
@@ -361,10 +399,12 @@ with gr.Blocks(title="SOCR Brain Image Generator backend") as demo:
         run.click(preview, [tumour, lobe, level, size, seed], [out_images, out_record])
 
     with gr.Tab("WaveDiT 3D"):
-        # The 128^3 volume is displayed as one mid-axial slice: Gradio has no volume renderer, and
-        # the point of this form is to prove the model loaded and sampled, not to browse the brain.
+        # The volume is displayed as one mid-axial slice: Gradio has no volume renderer, and the
+        # point of this form is to prove the model loaded and sampled, not to browse the brain.
         with gr.Row():
-            wd_age = gr.Number(value=50, precision=0, label="Patient age (6-95)")
+            # Each checkpoint has its own trained age range (128: 5.9-88, 256: 23.5-33) and
+            # generate_volume clamps to it; the JSON below shows the age actually used.
+            wd_age = gr.Number(value=50, precision=0, label="Patient age (clamped to the checkpoint's range)")
             wd_steps = gr.Slider(1, 50, value=10, step=1, label="Sampling steps")
             wd_res = gr.Dropdown(list(wavedit_inf.RESOLUTIONS), value=wavedit_inf.DEFAULT_RESOLUTION,
                                  label="Resolution")

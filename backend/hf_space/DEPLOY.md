@@ -26,7 +26,7 @@
    ▲ at boot: snapshot_download (Space secret HF_TOKEN)        │ publish
    │                                                           ▼
  HF model repo  ALIUD1/braingen-assets  [PRIVATE]           Supabase (storage + DB)  [unchanged]
-   model/          7 GAN weight files (~450 MB) + WaveDiT-128.pth (1.7 GB)
+   model/          7 GAN weight files (~450 MB) + WaveDiT-128.pth, WaveDiT-256.pth (1.7 GB each)
    conddiff_bundle/  = web_bundle/ (checkpoint + 42 BraTS slices + manifest, 367 MB)
 ```
 
@@ -114,13 +114,17 @@ Laptop (the 7 GAN files the code loads):
 hf repos create ALIUD1/braingen-assets --private
 hf upload ALIUD1/braingen-assets C:/Users/alexl/code/Research/socr/_socr_checkpoints/app/inference/model model --include generator_epoch_200_seg.pth --include generator_epoch_145.pth --include generator_epoch_95_seg.pth --include generator_coarse_epoch_16_2500.pth --include generator_fine_epoch_16_2500.pth --include generator_epoch_6100.pth --include generator_epoch_3d64.pth
 ```
-WaveDiT's checkpoint goes to the same `model/` folder, so `snapshot_download` at boot drops it where
-`inference/wavedit_inference.py` looks for it. It is ~1.7 GB, so it is a separate upload:
+WaveDiT's checkpoints go to the same `model/` folder, so `snapshot_download` at boot drops them where
+`inference/wavedit_inference.py` looks for them. They are ~1.7 GB each, so they are separate uploads:
 ```bash
 hf upload ALIUD1/braingen-assets <path>/WaveDiT-128.pth model/WaveDiT-128.pth
+hf upload ALIUD1/braingen-assets <path>/WaveDiT-256.pth model/WaveDiT-256.pth
 ```
-WaveDiT is OPTIONAL at boot: if this file is absent the Space still starts and serves the other six
-models, and only WaveDiT requests fail (app.py wraps the load and logs the reason).
+WaveDiT is OPTIONAL at boot, per resolution: if a file is absent the Space still starts and serves
+everything else, and only requests for that resolution fail (app.py wraps each load and logs the
+reason). The 256 window is its own variable, `WAVEDIT_256_GPU_DURATION` (default 80; 128 keeps
+`WAVEDIT_GPU_DURATION`, default 60). Like the diffuser, every WaveDiT volume records `gpu_seconds`:
+time the first 50-step 256 run after a restart and tighten the window to ~1.5x that (<= 80).
 
 Great Lakes **login node**, which has internet (compute nodes don't):
 ```bash

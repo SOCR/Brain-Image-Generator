@@ -112,7 +112,7 @@ async def list_models():
         "braingen_WaveletGAN_Multicontrast_BraTS_v1 (2D)",
         "braingen_diffuser_BraTS_v1 (2D)",
         "braingen_gan3d_BraTS_64_v1 (3D)",
-        # WaveDiT, the 128^3 age-conditioned wavelet flow-matching model.
+        # WaveDiT, the age-conditioned wavelet flow-matching model (128^3 and 256^3 checkpoints).
         "braingen_WaveDiT_v1 (3D)",
         # Atlas-guided conditional diffuser. NOTE: this endpoint is cosmetic - the frontend
         # hardcodes its own model list in ParameterControlPanel.tsx and never calls GET /models
@@ -134,8 +134,9 @@ async def check_model_files():
         # --- braingen_WaveDiT_v1 (3D) --------------------------------------------------------
         # 1.7 GB, so it is delivered out-of-band like the GAN weights and is not in git. This
         # entry is the only way to confirm from outside the container that the copy landed.
-        # The path must stay in lockstep with inference/wavedit_inference.py's CKPT_FILENAME.
+        # The paths must stay in lockstep with inference/wavedit_inference.py's RESOLUTIONS.
         "WAVEDIT_128": os.path.join(os.getcwd(), "inference/model/WaveDiT-128.pth"),
+        "WAVEDIT_256": os.path.join(os.getcwd(), "inference/model/WaveDiT-256.pth"),
         # --- braingen_CondDiffuser_BraTS_v1 assets -------------------------------------------
         # Unlike the GANs, this model needs more than a weights file: it also needs conditioning
         # (a patient T1, a tumour mask and 6 atlas lobe maps) that the website has no way to

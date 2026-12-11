@@ -17,7 +17,7 @@ import inference.gan_3d_inference_v1 as gan3d
 # reimplemented in numpy), so a missing optional dependency cannot break this import. Its
 # startup asset check is likewise wrapped so that missing weights set a flag instead of raising.
 import inference.conddiff_inference as cdiff
-# WaveDiT, the 128^3 wavelet flow-matching model (braingen_WaveDiT_v1 (3D)). Same module-scope
+# WaveDiT, the 128^3/256^3 wavelet flow-matching model (braingen_WaveDiT_v1 (3D)). Same module-scope
 # placement as the others, and for the same reason it is safe here: inference/wavedit_inference.py
 # imports only numpy and nibabel at module scope and defers torch and the vendored `wavedit`
 # package to the call, so a deployment missing that package fails THIS model at request time
@@ -64,7 +64,7 @@ def generate_image(user_id, project_id, model_name, n_images, params, is_playgro
             n_images = cdiff.MAX_IMAGES
 
         # Same reasoning as the diffuser above, for a different reason: one WaveDiT sample is a full
-        # ODE loop over a 1.7 GB model that writes a 128^3 volume, so five of them in one
+        # ODE loop over a 1.7 GB model that writes a 128^3 or 256^3 volume, so five of them in one
         # synchronous request would block the single uvicorn worker for the sum of all five.
         if model_name == "braingen_WaveDiT_v1 (3D)" and n_images > wavedit_inf.MAX_IMAGES:
             print(f"Clamping n_images {n_images} -> {wavedit_inf.MAX_IMAGES} for {model_name}")
@@ -126,7 +126,7 @@ def generate_image(user_id, project_id, model_name, n_images, params, is_playgro
                     image_path = gan3d.inference(model_name, resolution, save_path, user_id, project_id, is_playground)
 
                 elif model_name == "braingen_WaveDiT_v1 (3D)":
-                    # WaveDiT 128^3, conditioned on patient age. The model_name literal must match
+                    # WaveDiT 128^3 or 256^3, conditioned on patient age. The model_name literal must match
                     # the `id` in ParameterControlPanel.tsx's models3D array byte-for-byte,
                     # including the space before "(3D)" -- that string is POSTed verbatim as
                     # model_name and compared with == here.
@@ -134,13 +134,12 @@ def generate_image(user_id, project_id, model_name, n_images, params, is_playgro
                     # Every key uses .get() with the frontend's own default, for the same reason the
                     # diffuser branch above does: a bare KeyError would be swallowed by the except
                     # at the bottom of this loop and returned as HTTP 200 with an empty list, i.e. a
-                    # green "Success" toast over a blank viewer. resolution is ignored on purpose
-                    # (this checkpoint is native 128^3 only) and accepted only so the shared
-                    # resolution control cannot raise.
-                    age = params.get("age", 50.0)      # years, clamped to 6..95 by the module
+                    # green "Success" toast over a blank viewer. resolution selects the checkpoint
+                    # ("128" or "256"; anything else falls back to "128" in the module).
+                    age = params.get("age", 50.0)      # years, clamped to the checkpoint's range by the module
                     steps = params.get("steps", wavedit_inf.DEFAULT_STEPS)  # ODE steps, 1..50
                     seed = params.get("seed", 42 + i)
-                    resolution = params.get("resolution", wavedit_inf.DEFAULT_RESOLUTION)  # "128"
+                    resolution = params.get("resolution", wavedit_inf.DEFAULT_RESOLUTION)  # "128" | "256"
 
                     image_path = wavedit_inf.inference(
                         model_name=model_name,

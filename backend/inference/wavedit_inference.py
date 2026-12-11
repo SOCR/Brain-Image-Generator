@@ -1,4 +1,4 @@
-"""wavedit_inference.py -- braingen_WaveDiT_v1 (3D): the WaveDiT 128^3 wavelet flow-matching model.
+"""wavedit_inference.py -- braingen_WaveDiT_v1 (3D): the WaveDiT wavelet flow-matching model (128^3, 256^3).
 
 WHAT THIS MODEL IS. WaveDiT generates a whole 3D brain volume in ONE pass per ODE step, in the
 3D Haar wavelet domain, conditioned only on patient AGE. It is a flow-matching model (not a GAN
@@ -12,11 +12,13 @@ package (backend/wavedit/) pulls in torch, einops, PyYAML and tqdm, so it is imp
 inside :func:`get_wavedit_model`, exactly as conddiff_inference.py treats diffusers. A deployment
 that forgot to ship the package fails only this model, at request time, with a readable error.
 
-THE WEIGHTS. ``inference/model/WaveDiT-128.pth`` (~1.7 GB, fp32), delivered out of band like every
-other .pth in this repo -- it is not in git. The checkpoint is SELF-CONTAINED: alongside
-``model_state_dict`` it carries the resolved ``config`` and the dataset-derived condition metadata
-(``condition_config``/``condition_ranges``/``categorical_maps``/``null_conditions``), so the
-architecture is rebuilt from the file itself rather than from a constants table duplicated here.
+THE WEIGHTS. ``inference/model/WaveDiT-128.pth`` and ``WaveDiT-256.pth`` (~1.7 GB each, fp32),
+delivered out of band like every other .pth in this repo -- they are not in git. The 256 checkpoint
+is the SAME architecture (142,012,367 parameters) fine-tuned from the 128 one on 256^3 volumes, so
+both build through the same code path; only the file and the output size differ. Each checkpoint
+is SELF-CONTAINED: alongside ``model_state_dict`` it carries the resolved ``config`` and the
+dataset-derived condition metadata (``condition_config``/``condition_ranges``/``categorical_maps``/
+``null_conditions``), so the architecture is rebuilt from the file itself rather than from a constants table duplicated here.
 
 DEVICE. ``WAVEDIT_DEVICE`` overrides (e.g. ``cpu``/``cuda:1``); otherwise CUDA when available.
 On the Hugging Face ZeroGPU Space this runs inside the worker that hf_space/app.py attaches to the
@@ -26,6 +28,12 @@ ORIENTATION. The saved volume uses the identity affine, like the legacy 2D/diffu
 is trained on the project's own preprocessed OpenBHB volumes, so it emits a volume in that
 canonical layout already; orient3d.py's atlas fit is a fix for the 3D GANs, whose AP/SI direction
 is random per sample, and applying it here would risk flipping a correctly oriented volume.
+The 256 checkpoint (trained on a different preprocessing, brain_hr_256) emits the SAME array
+layout, so it gets the same treatment. Checked on its output, not assumed (2026-12-10, 10 Euler
+steps, age 28, seeds 1-6, against 128 at the same settings): the mid-sagittal slice has the
+frontal lobe at high axis-1 and the cerebellum at low axis-1 in both, superior at high axis-2 in
+both, and the frontal/occipital petalia (the brain's usual left-right torque) has the same sign in
+both (6/6 samples at 256, 5/6 at 128), so neither A-P nor L-R is reversed between the two.
 """
 
 import os
@@ -40,11 +48,12 @@ import nibabel as nib
 CKPT_FILENAME = "WaveDiT-128.pth"
 
 # Output resolutions this deployment can serve, keyed by the string the UI sends. Each entry is
-# (checkpoint, native volume size). Only the native 128^3 checkpoint ships today, so there is one
-# entry -- but the resolution the UI sends IS honoured here, so adding a second checkpoint later is
-# a one-line change here plus a dropdown item in ParameterControlPanel.tsx, not a new code path.
+# (checkpoint, native volume size). Each checkpoint generates at its own native size (the size
+# comes from the config INSIDE the file; the tuple here is the expected value, printed per run),
+# so the resolution is a choice of checkpoint, not a resampling step.
 RESOLUTIONS = {
     "128": (CKPT_FILENAME, (128, 128, 128)),
+    "256": ("WaveDiT-256.pth", (256, 256, 256)),
 }
 DEFAULT_RESOLUTION = "128"
 
@@ -53,7 +62,7 @@ MIN_STEPS, MAX_STEPS = 1, 50
 DEFAULT_STEPS = 10
 
 # One request generates ONE volume. Unlike the 2D GANs (a single forward pass, milliseconds) every
-# sample here is a full ODE loop producing 128^3 voxels from a 1.7 GB model, and
+# sample here is a full ODE loop producing 128^3 or 256^3 voxels from a 1.7 GB model, and
 # image_generation.py runs the n_images loop SEQUENTIALLY inside one synchronous request. The
 # dispatcher clamps to this, and ParameterControlPanel caps its Number of Images input to match.
 MAX_IMAGES = 1
@@ -65,7 +74,12 @@ FIXED_SAMPLER = "euler"
 FIXED_CFG_SCALE = 1.0
 CFG_RESCALE = 0.7
 
-# Age conditioning range the model was trained on (the UI's input is clamped to it).
+# Fallback age range, used only if a checkpoint carried no condition_ranges for age. The real
+# limits are PER CHECKPOINT and come from the file itself (see generate_volume): 128 was trained on
+# ages 5.9-88, 256 only on 23.5-33. The model clips the normalised age to [0, 1] internally
+# (wavelet_flow_matching.py), so an age outside the trained range silently produces the boundary
+# age's brain -- clamping here first means the age RECORDED with the image is the one the model
+# actually used.
 MIN_AGE, MAX_AGE = 6.0, 95.0
 
 # TURN torch.compile OFF FOR THE VENDORED PACKAGE, BEFORE IT IS IMPORTED.
@@ -83,8 +97,8 @@ MIN_AGE, MAX_AGE = 6.0, 95.0
 os.environ.setdefault("K_DIFFUSION_USE_COMPILE", "0")
 
 # Loaded once per process. A checkpoint this size is not re-read per request.
-# Keyed by RESOLUTIONS key ("128"), so adding a second checkpoint later caches independently
-# instead of silently serving the first model loaded.
+# Keyed by RESOLUTIONS key ("128", "256"), so each checkpoint caches independently instead of
+# silently serving the first model loaded.
 _cached = {}
 
 
@@ -192,6 +206,14 @@ def save_wavedit_volume(
     """
     folder_name = f"wavedit_{uuid.uuid4().hex}"
 
+    # SIZE. A 256^3 float32 volume is 64 MiB raw and measured 53-66 MiB as .nii.gz (the noise floor
+    # in the background does not compress), over Supabase's 50 MB per-file cap on the free plan --
+    # the upload would fail and the user would get a blank viewer. Stored as uint16 with the
+    # NIfTI scl_slope nibabel computes, it is ~27-33 MiB and reads back within 8e-6 of the float
+    # (the model samples in bf16, so no real precision is lost). 128^3 stays float32 (6-8 MiB),
+    # unchanged from before.
+    data_dtype = np.uint16 if generated_volume.size > 128 ** 3 else None
+
     if user_id and project_id:
         from supabase_storage import upload_nifti_to_supabase
 
@@ -199,6 +221,7 @@ def save_wavedit_volume(
             nifti_data=generated_volume,
             filename="mri3D.nii.gz",
             affine=np.eye(4),
+            data_dtype=data_dtype,
             user_id=user_id,
             project_id=project_id,
             folder_name=folder_name,
@@ -210,7 +233,10 @@ def save_wavedit_volume(
     folder_path = os.path.join(save_path, folder_name)
     os.makedirs(folder_path, exist_ok=True)
     file_path = os.path.join(folder_path, "mri3D.nii.gz")
-    nib.save(nib.Nifti1Image(generated_volume, affine=np.eye(4)), file_path)
+    img = nib.Nifti1Image(generated_volume, affine=np.eye(4))
+    if data_dtype is not None:
+        img.set_data_dtype(data_dtype)
+    nib.save(img, file_path)
     return folder_path
 
 
@@ -239,7 +265,6 @@ def generate_volume(age=50.0, steps=DEFAULT_STEPS, seed=42, resolution=DEFAULT_R
         age = float(age)
     except (TypeError, ValueError):
         age = 50.0
-    age = max(MIN_AGE, min(MAX_AGE, age))
 
     seed = _coerce_seed(seed)
     if seed is not None:
@@ -247,6 +272,11 @@ def generate_volume(age=50.0, steps=DEFAULT_STEPS, seed=42, resolution=DEFAULT_R
 
     model, _cfg = get_wavedit_model(key)
     model.num_flow_steps_sampling = steps
+
+    # Clamp to THIS checkpoint's trained age range (see MIN_AGE above for why), read from the
+    # loaded model rather than a table here, so a retrained checkpoint brings its own limits.
+    age_range = getattr(model, "condition_ranges", {}).get("age", {"min": MIN_AGE, "max": MAX_AGE})
+    age = max(age_range["min"], min(age_range["max"], age))
 
     print(f"[WaveDiT] age={age} steps={steps} seed={seed} resolution={key} out={out_shape} "
           f"sampler={FIXED_SAMPLER} cfg_scale={FIXED_CFG_SCALE}")
